@@ -5,38 +5,55 @@ namespace codecrafters_redis;
 partial class RedisServer
 {
     /// <summary>
-    /// Adds or updates a member in the sorted set stored at <paramref name="key"/>.
-    /// Creates the sorted set if it does not already exist.
+    /// Adds or updates each score/member pair of <c>ZADD key score member [score member ...]</c>
+    /// in the sorted set stored at <c>parts[1]</c>, creating the set if it does not already exist.
+    /// Every score is checked before anything is written, and the reply is the number of
+    /// members that were new.
     /// </summary>
-    private string ZAdd(string key, string scoreStr, string member)
+    private string ZAdd(string[] parts)
     {
-        if (!double.TryParse(scoreStr, System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out double score))
+        if (parts.Length < 4 || (parts.Length - 2) % 2 != 0)
+            return "-ERR syntax error\r\n";
+
+        string key = parts[1];
+        int pairCount = (parts.Length - 2) / 2;
+        var scores = new double[pairCount];
+        for (int i = 0; i < pairCount; i++)
         {
-            return "-ERR value is not a valid float\r\n";
+            if (!double.TryParse(parts[2 + 2 * i], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out scores[i]))
+            {
+                return "-ERR value is not a valid float\r\n";
+            }
         }
 
-        if (!_dataStore.ContainsKey(key))
+        List<SortedSetEntry> set;
+        if (_dataStore.TryGetValue(key, out StoredValue? sv))
         {
-            _dataStore[key] = new StoredValue(new List<SortedSetEntry> { new(member, score) });
-            return ":1\r\n";
+            if (sv.SortedSet == null)
+                return WrongTypeError;
+            set = sv.SortedSet;
+        }
+        else
+        {
+            set = new List<SortedSetEntry>();
+            _dataStore[key] = new StoredValue(set);
         }
 
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv) || sv.SortedSet == null)
-            return WrongTypeError;
-
-        var existing = sv.SortedSet.FirstOrDefault(e => e.Member == member);
-        if (existing != null)
+        int added = 0;
+        for (int i = 0; i < pairCount; i++)
         {
-            sv.SortedSet.Remove(existing);
-            sv.SortedSet.Add(new SortedSetEntry(member, score));
-            sv.SortedSet.Sort();
-            return ":0\r\n";
+            string member = parts[3 + 2 * i];
+            int index = set.FindIndex(e => e.Member == member);
+            if (index >= 0)
+                set.RemoveAt(index);
+            else
+                added++;
+            set.Add(new SortedSetEntry(member, scores[i]));
         }
 
-        sv.SortedSet.Add(new SortedSetEntry(member, score));
-        sv.SortedSet.Sort();
-        return ":1\r\n";
+        set.Sort();
+        return $":{added}\r\n";
     }
 
     /// <summary>
