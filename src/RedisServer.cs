@@ -500,7 +500,7 @@ partial class RedisServer
 
     private string HandleZAdd(Socket client, string[] parts)
     {
-        string result = ZAdd(parts[1], parts[2], parts[3]);
+        string result = ZAdd(parts);
         NotifyKeyModified(parts[1], client);
         return result;
     }
@@ -692,7 +692,7 @@ partial class RedisServer
             "SET" when parts.Length >= 3 => ExecSet(parts, client),
             "GET" when parts.Length > 1 => GetStringValue(parts[1]),
             "INCR" when parts.Length >= 2 => IncrementKey(parts[1]),
-            "ZADD" when parts.Length >= 4 => ZAdd(parts[1], parts[2], parts[3]),
+            "ZADD" when parts.Length >= 4 => ZAdd(parts),
             "GEOADD" when parts.Length >= 5 => GeoAdd(parts),
             "GEOPOS" when parts.Length >= 3 => GeoPos(parts),
             "GEODIST" when parts.Length >= 4 => GeoDist(parts[1], parts[2], parts[3]),

@@ -12,6 +12,9 @@ namespace RedisServer.Tests;
 ///      not be silently dropped.
 ///   3. AOF expiry replay – keys persisted with a relative PX expiry must not be
 ///      resurrected after a server restart.
+///   4. Byte-based RESP – multi-byte UTF-8 payloads must round-trip correctly.
+///   5. XREAD replies must include each stream's entries.
+///   6. ZADD must add every score/member pair.
 /// </summary>
 public class RegressionTests
 {
@@ -335,7 +338,72 @@ public class RegressionTests
         Assert.Contains($"${expectedBytes}\r\n{element}", rangeResp);
     }
 
+    // ──────────────────────────────────────────────────────────────────────────
+    // 5. XREAD must return each stream's entries, not only the stream name.
+    // ──────────────────────────────────────────────────────────────────────────
 
+    private const string ExpectedXReadReply =
+        "*1\r\n" +
+        "*2\r\n$2\r\nst\r\n" +
+        "*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$4\r\ntemp\r\n$2\r\n36\r\n";
+
+    [Fact]
+    public async Task XRead_ReturnsEntries()
+    {
+        await using var server = await RedisServerFixture.StartAsync();
+        await using var client = await RedisClient.ConnectAsync(server.Port);
+
+        await client.SendCommandAsync("XADD", "st", "1-1", "temp", "36");
+        string resp = await client.SendCommandAsync("XREAD", "STREAMS", "st", "0-0");
+
+        Assert.Equal(ExpectedXReadReply, resp);
+    }
+
+    [Fact]
+    public async Task XReadBlock_ReturnsEntries_WhenWoken()
+    {
+        await using var server = await RedisServerFixture.StartAsync();
+        await using var reader = await RedisClient.ConnectAsync(server.Port);
+        await using var writer = await RedisClient.ConnectAsync(server.Port);
+
+        await reader.SendRawAsync(BuildResp("XREAD", "BLOCK", "2000", "STREAMS", "st", "$"));
+        await Task.Delay(200);
+        await writer.SendCommandAsync("XADD", "st", "1-1", "temp", "36");
+
+        Assert.Equal(ExpectedXReadReply, await reader.ReadResponseAsync());
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // 6. ZADD with several score/member pairs must add every pair.
+    // ──────────────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task ZAdd_AddsEveryPair()
+    {
+        await using var server = await RedisServerFixture.StartAsync();
+        await using var client = await RedisClient.ConnectAsync(server.Port);
+
+        Assert.Equal(":3\r\n", await client.SendCommandAsync("ZADD", "z", "1", "a", "2.5", "b", "0", "c"));
+        // "a" is updated (not new), "d" is new.
+        Assert.Equal(":1\r\n", await client.SendCommandAsync("ZADD", "z", "3", "a", "4", "d"));
+        Assert.Equal(":4\r\n", await client.SendCommandAsync("ZCARD", "z"));
+        Assert.Equal(
+            "*4\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nd\r\n",
+            await client.SendCommandAsync("ZRANGE", "z", "0", "-1"));
+    }
+
+    [Fact]
+    public async Task ZAdd_BadScore_AddsNothing()
+    {
+        await using var server = await RedisServerFixture.StartAsync();
+        await using var client = await RedisClient.ConnectAsync(server.Port);
+
+        string resp = await client.SendCommandAsync("ZADD", "z", "1", "a", "oops", "b");
+
+        Assert.StartsWith("-ERR", resp);
+        Assert.Equal(":0\r\n", await client.SendCommandAsync("ZCARD", "z"));
+        Assert.StartsWith("-ERR syntax error", await client.SendCommandAsync("ZADD", "z", "1", "a", "2"));
+    }
 
     private static string BuildResp(params string[] args)
     {

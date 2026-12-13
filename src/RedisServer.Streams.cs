@@ -306,6 +306,7 @@ partial class RedisServer
         {
             sb.Append("*2\r\n");
             sb.Append($"${Encoding.UTF8.GetByteCount(key)}\r\n{key}\r\n");
+            sb.Append(BuildStreamEntryArray(entries));
         }
 
         return sb.ToString();
