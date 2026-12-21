@@ -18,6 +18,33 @@ partial class RedisServer
     }
 
     /// <summary>
+    /// Returns the bit at <paramref name="offsetStr"/> in the string stored at <paramref name="key"/>.
+    /// Missing keys and offsets past the end of the string read as 0.
+    /// </summary>
+    private string GetBit(string key, string offsetStr)
+    {
+        if (!long.TryParse(offsetStr, out long offset) || offset < 0 || offset > MaxBitOffset)
+            return BitOffsetError;
+
+        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
+            return ":0\r\n";
+        if (sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value)
+        {
+            _dataStore.TryRemove(key, out _);
+            return ":0\r\n";
+        }
+        if (sv.Value == null)
+            return WrongTypeError;
+
+        long byteIndex = offset >> 3;
+        if (byteIndex >= sv.Value.Length)
+            return ":0\r\n";
+
+        int mask = 0x80 >> (int)(offset & 7);
+        return (sv.Value[(int)byteIndex] & mask) != 0 ? ":1\r\n" : ":0\r\n";
+    }
+
+    /// <summary>
     /// Sets or clears the bit at <paramref name="offsetStr"/> in the string stored at
     /// <paramref name="key"/>, growing the string with zero bytes as needed.
     /// Bitmaps are stored as strings with one char per byte (0–255); bit 0 is the
