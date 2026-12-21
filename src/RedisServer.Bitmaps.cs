@@ -18,6 +18,22 @@ partial class RedisServer
     }
 
     /// <summary>
+    /// Returns the length in bytes of the string stored at <paramref name="key"/>, or 0 if it does not exist.
+    /// Strings hold one char per byte (see <see cref="SetBit"/>), so the char count is the byte count.
+    /// </summary>
+    private string StrLen(string key)
+    {
+        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
+            return ":0\r\n";
+        if (sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value)
+        {
+            _dataStore.TryRemove(key, out _);
+            return ":0\r\n";
+        }
+        return sv.Value != null ? $":{sv.Value.Length}\r\n" : WrongTypeError;
+    }
+
+    /// <summary>
     /// Returns the bit at <paramref name="offsetStr"/> in the string stored at <paramref name="key"/>.
     /// Missing keys and offsets past the end of the string read as 0.
     /// </summary>
