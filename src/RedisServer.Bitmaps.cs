@@ -18,6 +18,73 @@ partial class RedisServer
     }
 
     /// <summary>
+    /// Counts set bits in the string stored at <c>parts[1]</c>, optionally limited to
+    /// <c>start end [BYTE|BIT]</c>. Indexes are inclusive and may be negative (counted from the end);
+    /// the unit defaults to BYTE.
+    /// </summary>
+    private string BitCount(string[] parts)
+    {
+        string key = parts[1];
+        bool hasRange = parts.Length >= 4;
+        if (parts.Length == 3 || parts.Length > 5)
+            return "-ERR syntax error\r\n";
+
+        long start = 0, end = 0;
+        bool bitUnit = false;
+        if (hasRange)
+        {
+            if (!long.TryParse(parts[2], out start) || !long.TryParse(parts[3], out end))
+                return "-ERR value is not an integer or out of range\r\n";
+            if (parts.Length == 5)
+            {
+                string unit = parts[4].ToUpper();
+                if (unit == "BIT") bitUnit = true;
+                else if (unit != "BYTE") return "-ERR syntax error\r\n";
+            }
+        }
+
+        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
+            return ":0\r\n";
+        if (sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value)
+        {
+            _dataStore.TryRemove(key, out _);
+            return ":0\r\n";
+        }
+        if (sv.Value == null)
+            return WrongTypeError;
+
+        string bytes = sv.Value;
+        long total = bitUnit ? bytes.Length * 8L : bytes.Length;
+        if (!hasRange) { start = 0; end = total - 1; }
+        if (start < 0) start = Math.Max(0, start + total);
+        if (end < 0) end = Math.Max(0, end + total);
+        if (end >= total) end = total - 1;
+        if (total == 0 || start > end)
+            return ":0\r\n";
+
+        long firstBit = bitUnit ? start : start * 8;
+        long lastBit = bitUnit ? end : (end * 8) + 7;
+
+        long count = 0;
+        for (long bit = firstBit; bit <= lastBit;)
+        {
+            int byteIndex = (int)(bit >> 3);
+            int bitInByte = (int)(bit & 7);
+            if (bitInByte == 0 && bit + 7 <= lastBit)
+            {
+                count += System.Numerics.BitOperations.PopCount((uint)bytes[byteIndex]);
+                bit += 8;
+            }
+            else
+            {
+                if ((bytes[byteIndex] & (0x80 >> bitInByte)) != 0) count++;
+                bit++;
+            }
+        }
+        return $":{count}\r\n";
+    }
+
+    /// <summary>
     /// Returns the length in bytes of the string stored at <paramref name="key"/>, or 0 if it does not exist.
     /// Strings hold one char per byte (see <see cref="SetBit"/>), so the char count is the byte count.
     /// </summary>
