@@ -17,6 +17,70 @@ partial class RedisServer
         return result;
     }
 
+    private string HandleBitOp(Socket client, string[] parts)
+    {
+        string result = BitOp(parts);
+        if (result[0] == ':')
+            NotifyKeyModified(parts[2], client);
+        return result;
+    }
+
+    /// <summary>
+    /// Implements <c>BITOP AND|OR|XOR|NOT destkey srckey [srckey ...]</c>. Missing source keys
+    /// count as empty strings, and shorter sources are zero-padded to the longest one.
+    /// Stores the result at destkey (deleting it if the result is empty) and returns its length in bytes.
+    /// </summary>
+    private string BitOp(string[] parts)
+    {
+        string op = parts[1].ToUpper();
+        if (op is not ("AND" or "OR" or "XOR" or "NOT"))
+            return "-ERR syntax error\r\n";
+        if (op == "NOT" && parts.Length != 4)
+            return "-ERR BITOP NOT must be called with a single source key.\r\n";
+
+        string destKey = parts[2];
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var sources = new List<string>();
+        for (int i = 3; i < parts.Length; i++)
+        {
+            if (!_dataStore.TryGetValue(parts[i], out StoredValue? sv)
+                || (sv.ExpiryMs.HasValue && now > sv.ExpiryMs.Value))
+            {
+                sources.Add(string.Empty);
+                continue;
+            }
+            if (sv.Value == null)
+                return WrongTypeError;
+            sources.Add(sv.Value);
+        }
+
+        int length = sources.Max(s => s.Length);
+        if (length == 0)
+        {
+            _dataStore.TryRemove(destKey, out _);
+            return ":0\r\n";
+        }
+
+        var result = new char[length];
+        for (int i = 0; i < length; i++)
+        {
+            int acc = ByteAt(sources[0], i);
+            if (op == "NOT")
+                acc = ~acc;
+            for (int s = 1; s < sources.Count; s++)
+            {
+                int b = ByteAt(sources[s], i);
+                acc = op switch { "AND" => acc & b, "OR" => acc | b, _ => acc ^ b };
+            }
+            result[i] = (char)(acc & 0xFF);
+        }
+
+        _dataStore[destKey] = new StoredValue(new string(result));
+        return $":{length}\r\n";
+    }
+
+    private static int ByteAt(string s, int index) => index < s.Length ? s[index] : 0;
+
     /// <summary>
     /// Counts set bits in the string stored at <c>parts[1]</c>, optionally limited to
     /// <c>start end [BYTE|BIT]</c>. Indexes are inclusive and may be negative (counted from the end);
