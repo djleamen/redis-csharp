@@ -1,154 +1,80 @@
-using System.Text;
+using System.Globalization;
 
 namespace codecrafters_redis;
 
-partial class RedisServer
+/// <summary>Geospatial commands. Positions are stored as sorted set scores.</summary>
+sealed partial class RedisServer
 {
-    /// <summary>
-    /// Adds a geospatial member to the sorted set at the key specified in <paramref name="parts"/>,
-    /// encoding the longitude/latitude as a geohash score.
-    /// </summary>
-    private string GeoAdd(string[] parts)
+    /// <summary>Implements <c>GEOADD key longitude latitude member [...]</c>.</summary>
+    private string GeoAdd(Connection client, string[] args)
     {
-        if (!double.TryParse(parts[2], System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double lon) ||
-            !double.TryParse(parts[3], System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double lat))
+        if ((args.Length - 2) % 3 != 0) throw new RedisException(SyntaxError);
+        var members = new List<(string, double)>();
+        for (int i = 2; i < args.Length; i += 3)
         {
-            return "-ERR invalid longitude,latitude pair\r\n";
+            var (longitude, latitude) = ParsePosition(args[i], args[i + 1]);
+            members.Add((args[i + 2], GeoUtils.EncodeGeoHash(longitude, latitude)));
         }
-
-        if (lon < -180.0 || lon > 180.0)
-            return $"-ERR invalid longitude value {lon:F6}\r\n";
-
-        if (lat < -85.05112878 || lat > 85.05112878)
-            return $"-ERR invalid latitude value {lat:F6}\r\n";
-
-        string key = parts[1];
-        string member = parts[4];
-        double score = GeoUtils.EncodeGeoHash(lon, lat);
-
-        if (!_dataStore.ContainsKey(key))
-        {
-            _dataStore[key] = new StoredValue(new List<SortedSetEntry> { new(member, score) });
-            return ":1\r\n";
-        }
-
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv) || sv.SortedSet == null)
-            return WrongTypeError;
-
-        var existing = sv.SortedSet.FirstOrDefault(e => e.Member == member);
-        if (existing != null)
-        {
-            sv.SortedSet.Remove(existing);
-            sv.SortedSet.Add(new SortedSetEntry(member, score));
-            sv.SortedSet.Sort();
-            return ":0\r\n";
-        }
-
-        sv.SortedSet.Add(new SortedSetEntry(member, score));
-        sv.SortedSet.Sort();
-        return ":1\r\n";
+        return AddMembers(args, members);
     }
 
-    /// <summary>
-    /// Returns the longitude and latitude of one or more members stored in the
-    /// geo sorted set identified by the key in <paramref name="parts"/>.
-    /// </summary>
-    private string GeoPos(string[] parts)
+    private static (double Longitude, double Latitude) ParsePosition(string longitudeArg, string latitudeArg)
     {
-        string key = parts[1];
-        int memberCount = parts.Length - 2;
-        var sb = new StringBuilder();
-        sb.Append($"*{memberCount}\r\n");
-
-        for (int i = 2; i < parts.Length; i++)
-        {
-            string member = parts[i];
-            if (_dataStore.TryGetValue(key, out StoredValue? sv) && sv.SortedSet != null)
-            {
-                var entry = sv.SortedSet.FirstOrDefault(e => e.Member == member);
-                if (entry != null)
-                {
-                    var (decLon, decLat) = GeoUtils.DecodeGeoHash((long)entry.Score);
-                    string lonStr = decLon.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-                    string latStr = decLat.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-                    sb.Append($"*2\r\n${lonStr.Length}\r\n{lonStr}\r\n${latStr.Length}\r\n{latStr}\r\n");
-                    continue;
-                }
-            }
-            sb.Append("*-1\r\n");
-        }
-
-        return sb.ToString();
+        double longitude = ParseDouble(longitudeArg), latitude = ParseDouble(latitudeArg);
+        if (Math.Abs(longitude) > 180 || Math.Abs(latitude) > GeoUtils.MaxLatitude)
+            throw new RedisException(string.Create(CultureInfo.InvariantCulture,
+                $"ERR invalid longitude,latitude pair {longitude:F6},{latitude:F6}"));
+        return (longitude, latitude);
     }
 
-    /// <summary>
-    /// Computes the great-circle distance in meters between two members of the geo
-    /// sorted set at <paramref name="key"/>.
-    /// </summary>
-    private string GeoDist(string key, string member1, string member2)
+    private static double ParseUnit(string unit) => unit.ToLowerInvariant() switch
     {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv) || sv.SortedSet == null)
-            return "$-1\r\n";
+        "m" => 1,
+        "km" => 1000,
+        "mi" => 1609.34,
+        "ft" => 0.3048,
+        _ => throw new RedisException("ERR unsupported unit provided. please use M, KM, FT, MI")
+    };
 
-        var e1 = sv.SortedSet.FirstOrDefault(e => e.Member == member1);
-        var e2 = sv.SortedSet.FirstOrDefault(e => e.Member == member2);
-        if (e1 == null || e2 == null)
-            return "$-1\r\n";
-
-        var (lon1, lat1) = GeoUtils.DecodeGeoHash((long)e1.Score);
-        var (lon2, lat2) = GeoUtils.DecodeGeoHash((long)e2.Score);
-        double dist = GeoUtils.DistanceMeters(lat1, lon1, lat2, lon2);
-        string distStr = dist.ToString("F4", System.Globalization.CultureInfo.InvariantCulture);
-        return $"${distStr.Length}\r\n{distStr}\r\n";
+    private string GeoPos(Connection client, string[] args)
+    {
+        var set = Find<SortedSetValue>(args[1]);
+        return Reply.Array([.. args.Skip(2).Select(member =>
+        {
+            if (set?.Score(member) is not double score) return Reply.NilArray;
+            var (longitude, latitude) = GeoUtils.DecodeGeoHash((long)score);
+            return Reply.BulkArray([Reply.Number(longitude), Reply.Number(latitude)]);
+        })]);
     }
 
-    /// <summary>
-    /// Searches for members within a radius of a given longitude/latitude in the geo
-    /// sorted set. Currently supports only FROMLONLAT + BYRADIUS.
-    /// </summary>
-    private string GeoSearch(string[] parts)
+    /// <summary>Implements <c>GEODIST key member member [M|KM|FT|MI]</c>.</summary>
+    private string GeoDist(Connection client, string[] args)
     {
-        string key = parts[1];
+        double unit = args.Length > 4 ? ParseUnit(args[4]) : 1;
+        var set = Find<SortedSetValue>(args[1]);
+        if (set?.Score(args[2]) is not double from || set.Score(args[3]) is not double to) return Reply.Nil;
+        double distance = GeoUtils.DistanceMeters(GeoUtils.DecodeGeoHash((long)from), GeoUtils.DecodeGeoHash((long)to));
+        return Reply.Bulk((distance / unit).ToString("F4", CultureInfo.InvariantCulture));
+    }
 
-        if (parts[2].ToUpper() != "FROMLONLAT" || parts[5].ToUpper() != "BYRADIUS")
-            return "-ERR unsupported GEOSEARCH options\r\n";
+    /// <summary>Implements <c>GEOSEARCH key FROMLONLAT longitude latitude BYRADIUS radius unit</c>.</summary>
+    private string GeoSearch(Connection client, string[] args)
+    {
+        if (!args[2].Equals("FROMLONLAT", StringComparison.OrdinalIgnoreCase)
+            || !args[5].Equals("BYRADIUS", StringComparison.OrdinalIgnoreCase))
+            throw new RedisException("ERR only GEOSEARCH with FROMLONLAT and BYRADIUS is supported");
 
-        if (!double.TryParse(parts[3], System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double centerLon) ||
-            !double.TryParse(parts[4], System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double centerLat) ||
-            !double.TryParse(parts[6], System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double radius))
-        {
-            return "-ERR invalid arguments\r\n";
-        }
-
-        double unitMultiplier = parts[7].ToLower() switch
-        {
-            "km" => 1000.0,
-            "mi" => 1609.344,
-            "ft" => 0.3048,
-            _ => 1.0
-        };
-        double radiusMeters = radius * unitMultiplier;
+        var center = ParsePosition(args[3], args[4]);
+        double radius = ParseDouble(args[6]) * ParseUnit(args[7]);
+        if (radius < 0) throw new RedisException("ERR radius cannot be negative");
 
         var matches = new List<string>();
-        if (_dataStore.TryGetValue(key, out StoredValue? sv) && sv.SortedSet != null)
+        var set = Find<SortedSetValue>(args[1]);
+        for (int i = 0; i < (set?.Count ?? 0); i++)
         {
-            foreach (var entry in sv.SortedSet)
-            {
-                var (mLon, mLat) = GeoUtils.DecodeGeoHash((long)entry.Score);
-                if (GeoUtils.DistanceMeters(centerLat, centerLon, mLat, mLon) <= radiusMeters)
-                    matches.Add(entry.Member);
-            }
+            var (score, member) = set![i];
+            if (GeoUtils.DistanceMeters(center, GeoUtils.DecodeGeoHash((long)score)) <= radius) matches.Add(member);
         }
-
-        var sb = new StringBuilder();
-        sb.Append($"*{matches.Count}\r\n");
-        foreach (var m in matches)
-            sb.Append($"${m.Length}\r\n{m}\r\n");
-        return sb.ToString();
+        return Reply.BulkArray(matches);
     }
 }

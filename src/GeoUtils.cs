@@ -6,6 +6,9 @@ namespace codecrafters_redis;
 /// </summary>
 static class GeoUtils
 {
+    /// <summary>The largest latitude that Redis can store.</summary>
+    public const double MaxLatitude = 85.05112878;
+
     private const double EarthRadiusMeters = 6372797.560856;
 
     /// <summary>
@@ -19,7 +22,7 @@ static class GeoUtils
     public static long EncodeGeoHash(double longitude, double latitude)
     {
         double normLon = (longitude + 180.0) / 360.0;
-        double normLat = (latitude + 85.05112878) / 170.10225756;
+        double normLat = (latitude + MaxLatitude) / (2 * MaxLatitude);
 
         long lonBits = Math.Max(0L, Math.Min((1L << 26) - 1, (long)(normLon * (1L << 26))));
         long latBits = Math.Max(0L, Math.Min((1L << 26) - 1, (long)(normLat * (1L << 26))));
@@ -48,7 +51,7 @@ static class GeoUtils
         }
 
         double lon = (lonBits + 0.5) / (double)(1L << 26) * 360.0 - 180.0;
-        double lat = (latBits + 0.5) / (double)(1L << 26) * 170.10225756 - 85.05112878;
+        double lat = (latBits + 0.5) / (double)(1L << 26) * (2 * MaxLatitude) - MaxLatitude;
         return (lon, lat);
     }
 
@@ -56,17 +59,13 @@ static class GeoUtils
     /// Calculates the great-circle distance in meters between two geographic coordinates
     /// using the Haversine formula and Redis's earth-radius constant of 6372797.560856 m.
     /// </summary>
-    /// <param name="lat1Deg">Latitude of the first point in degrees.</param>
-    /// <param name="lon1Deg">Longitude of the first point in degrees.</param>
-    /// <param name="lat2Deg">Latitude of the second point in degrees.</param>
-    /// <param name="lon2Deg">Longitude of the second point in degrees.</param>
     /// <returns>Distance in meters.</returns>
-    public static double DistanceMeters(double lat1Deg, double lon1Deg, double lat2Deg, double lon2Deg)
+    public static double DistanceMeters((double Lon, double Lat) from, (double Lon, double Lat) to)
     {
-        double lat1 = lat1Deg * Math.PI / 180.0;
-        double lat2 = lat2Deg * Math.PI / 180.0;
-        double dLat = (lat2Deg - lat1Deg) * Math.PI / 180.0;
-        double dLon = (lon2Deg - lon1Deg) * Math.PI / 180.0;
+        double lat1 = from.Lat * Math.PI / 180.0;
+        double lat2 = to.Lat * Math.PI / 180.0;
+        double dLat = (to.Lat - from.Lat) * Math.PI / 180.0;
+        double dLon = (to.Lon - from.Lon) * Math.PI / 180.0;
 
         double a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2)
                  + Math.Cos(lat1) * Math.Cos(lat2)
