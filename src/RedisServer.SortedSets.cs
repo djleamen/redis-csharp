@@ -1,142 +1,49 @@
-using System.Text;
-
 namespace codecrafters_redis;
 
-partial class RedisServer
+sealed partial class RedisServer
 {
-    /// <summary>
-    /// Adds or updates a member in the sorted set stored at <paramref name="key"/>.
-    /// Creates the sorted set if it does not already exist.
-    /// </summary>
-    private string ZAdd(string key, string scoreStr, string member)
+    /// <summary>Implements <c>ZADD key score member [score member ...]</c>.</summary>
+    private string ZAdd(Connection client, string[] args)
     {
-        if (!double.TryParse(scoreStr, System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out double score))
-        {
-            return "-ERR value is not a valid float\r\n";
-        }
-
-        if (!_dataStore.ContainsKey(key))
-        {
-            _dataStore[key] = new StoredValue(new List<SortedSetEntry> { new(member, score) });
-            return ":1\r\n";
-        }
-
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv) || sv.SortedSet == null)
-            return WrongTypeError;
-
-        var existing = sv.SortedSet.FirstOrDefault(e => e.Member == member);
-        if (existing != null)
-        {
-            sv.SortedSet.Remove(existing);
-            sv.SortedSet.Add(new SortedSetEntry(member, score));
-            sv.SortedSet.Sort();
-            return ":0\r\n";
-        }
-
-        sv.SortedSet.Add(new SortedSetEntry(member, score));
-        sv.SortedSet.Sort();
-        return ":1\r\n";
+        if (args.Length % 2 != 0) throw new RedisException(SyntaxError);
+        var members = new List<(string, double)>();
+        for (int i = 2; i < args.Length; i += 2) members.Add((args[i + 1], ParseDouble(args[i])));
+        return AddMembers(args, members);
     }
 
-    /// <summary>
-    /// Returns the rank (zero-based index) of <paramref name="member"/> in the sorted set
-    /// at <paramref name="key"/>, ordered by ascending score.
-    /// </summary>
-    private string ZRank(string key, string member)
+    /// <summary>Adds members that were already checked, and returns how many are new.</summary>
+    private string AddMembers(string[] args, List<(string Member, double Score)> members)
     {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return "$-1\r\n";
-
-        if (sv.SortedSet == null)
-            return WrongTypeError;
-
-        for (int i = 0; i < sv.SortedSet.Count; i++)
-            if (sv.SortedSet[i].Member == member)
-                return $":{i}\r\n";
-
-        return "$-1\r\n";
+        var set = FindOrCreate<SortedSetValue>(args[1]);
+        int added = members.Count(m => set.Set(m.Member, m.Score));
+        Changed(args[1], args);
+        return Reply.Integer(added);
     }
 
-    /// <summary>
-    /// Returns the members in the sorted set at <paramref name="key"/> within the
-    /// specified inclusive index range, ordered by ascending score.
-    /// </summary>
-    private string ZRange(string key, string startStr, string stopStr)
+    private string ZRem(Connection client, string[] args)
     {
-        if (!int.TryParse(startStr, out int start) || !int.TryParse(stopStr, out int stop))
-            return "-ERR value is not an integer or out of range\r\n";
-
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return "*0\r\n";
-
-        if (sv.SortedSet == null)
-            return WrongTypeError;
-
-        int count = sv.SortedSet.Count;
-        if (start < 0) start = Math.Max(0, count + start);
-        if (stop < 0) stop = Math.Max(0, count + stop);
-
-        if (start >= count || start > stop)
-            return "*0\r\n";
-
-        stop = Math.Min(stop, count - 1);
-
-        var sb = new StringBuilder();
-        sb.Append($"*{stop - start + 1}\r\n");
-        for (int i = start; i <= stop; i++)
-            sb.Append($"${sv.SortedSet[i].Member.Length}\r\n{sv.SortedSet[i].Member}\r\n");
-
-        return sb.ToString();
+        string key = args[1];
+        if (Find<SortedSetValue>(key) is not { } set) return Reply.Integer(0);
+        int removed = args.Skip(2).Count(set.Remove);
+        if (set.Count == 0) _data.Remove(key);
+        if (removed > 0) Changed(key, args);
+        return Reply.Integer(removed);
     }
 
-    /// <summary>
-    /// Returns the number of members in the sorted set at <paramref name="key"/>.
-    /// </summary>
-    private string ZCard(string key)
+    private string ZRank(Connection client, string[] args) =>
+        Find<SortedSetValue>(args[1])?.Rank(args[2]) is int rank ? Reply.Integer(rank) : Reply.Nil;
+
+    private string ZScore(Connection client, string[] args) =>
+        Find<SortedSetValue>(args[1])?.Score(args[2]) is double score ? Reply.Bulk(Reply.Number(score)) : Reply.Nil;
+
+    private string ZCard(Connection client, string[] args) =>
+        Reply.Integer(Find<SortedSetValue>(args[1])?.Count ?? 0);
+
+    /// <summary>Implements ZRANGE by index.</summary>
+    private string ZRange(Connection client, string[] args)
     {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return ":0\r\n";
-
-        return sv.SortedSet == null
-            ? WrongTypeError
-            : $":{sv.SortedSet.Count}\r\n";
-    }
-
-    /// <summary>
-    /// Returns the score of <paramref name="member"/> in the sorted set at <paramref name="key"/>.
-    /// </summary>
-    private string ZScore(string key, string member)
-    {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return "$-1\r\n";
-
-        if (sv.SortedSet == null)
-            return WrongTypeError;
-
-        var entry = sv.SortedSet.FirstOrDefault(e => e.Member == member);
-        if (entry == null) return "$-1\r\n";
-
-        string scoreStr = entry.Score.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return $"${scoreStr.Length}\r\n{scoreStr}\r\n";
-    }
-
-    /// <summary>
-    /// Removes <paramref name="member"/> from the sorted set at <paramref name="key"/>.
-    /// Returns 1 if the member was removed, 0 if it did not exist.
-    /// </summary>
-    private string ZRem(string key, string member)
-    {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return ":0\r\n";
-
-        if (sv.SortedSet == null)
-            return WrongTypeError;
-
-        var entry = sv.SortedSet.FirstOrDefault(e => e.Member == member);
-        if (entry == null) return ":0\r\n";
-
-        sv.SortedSet.Remove(entry);
-        return ":1\r\n";
+        var set = Find<SortedSetValue>(args[1]);
+        var (start, length) = ParseRange(args[2], args[3], set?.Count ?? 0);
+        return Reply.BulkArray([.. Enumerable.Range(start, length).Select(rank => set![rank].Member)]);
     }
 }

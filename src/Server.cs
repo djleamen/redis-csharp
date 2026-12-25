@@ -1,49 +1,69 @@
 /**
- * Redis - A simple Redis server implementation in C#
+ * Redis - A Redis-compatible server in C#
  * From CodeCrafters.io build-your-own-redis (C#)
  *
  * Entry point: parses command-line arguments and starts the server.
- * All server logic lives in RedisServer.cs; data models in Models.cs;
- * protocol parsing in RespParser.cs; RDB loading in RdbLoader.cs;
- * and geo utilities in GeoUtils.cs.
  */
 
+using System.Net.Sockets;
 using codecrafters_redis;
 
-int port = 6379;
-string? masterHost = null;
-int? masterPort = null;
-string dir = Directory.GetCurrentDirectory();
-string dbfilename = "dump.rdb";
-string appendonly = "no";
-string appenddirname = "appendonlydir";
-string appendfilename = "appendonly.aof";
-string appendfsync = "everysec";
-
-for (int i = 0; i < args.Length - 1; i++)
+try
 {
-    string val = args[i + 1];
-    switch (args[i])
-    {
-        case "--port" when int.TryParse(val, out int p): port = p; break;
-        case "--replicaof": (masterHost, masterPort) = ParseReplicaOf(val); break;
-        case "--dir": dir = val; break;
-        case "--dbfilename": dbfilename = val; break;
-        case "--appendonly": appendonly = val; break;
-        case "--appenddirname": appenddirname = val; break;
-        case "--appendfilename": appendfilename = val; break;
-        case "--appendfsync": appendfsync = val; break;
-    }
+    await new RedisServer(ParseOptions(args)).RunAsync();
+    return 0;
+}
+catch (Exception e) when (e is ArgumentException or InvalidDataException or IOException
+                              or UnauthorizedAccessException or SocketException)
+{
+    Console.Error.WriteLine($"Cannot start: {e.Message}");
+    return 1;
 }
 
-static (string? host, int? port) ParseReplicaOf(string value)
+static RedisServerOptions ParseOptions(string[] args)
+{
+    var options = new RedisServerOptions();
+    for (int i = 0; i < args.Length;)
+    {
+        string name = args[i++];
+        var values = new List<string>();
+        while (i < args.Length && !args[i].StartsWith("--")) values.Add(args[i++]);
+        string value = string.Join(' ', values);
+
+        options = name switch
+        {
+            "--port" => options with { Port = ParsePort(value) },
+            "--replicaof" => options with { ReplicaOf = ParseReplicaOf(value) },
+            "--dir" => options with { Dir = value },
+            "--dbfilename" => options with { DbFilename = value },
+            "--appendonly" => options with { AppendOnly = OneOf(name, value, "yes", "no") == "yes" },
+            "--appenddirname" => options with { AppendDirName = value },
+            "--appendfilename" => options with { AppendFilename = value },
+            "--appendfsync" => options with { AppendFsync = OneOf(name, value, "always", "everysec", "no") },
+            _ => Ignore(options, name)
+        };
+    }
+    return options;
+}
+
+static RedisServerOptions Ignore(RedisServerOptions options, string name)
+{
+    Console.Error.WriteLine($"Ignoring unknown option '{name}'");
+    return options;
+}
+
+static int ParsePort(string value) =>
+    ushort.TryParse(value, out ushort port) ? port : throw new ArgumentException($"invalid port '{value}'");
+
+static (string, int) ParseReplicaOf(string value)
 {
     string[] parts = value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-    if (parts.Length == 2 && int.TryParse(parts[1], out int mp))
-        return (parts[0], mp);
-    return (null, null);
+    return parts.Length == 2
+        ? (parts[0], ParsePort(parts[1]))
+        : throw new ArgumentException("--replicaof needs a host and a port");
 }
 
-var server = new RedisServer(port, dir, dbfilename, masterHost, masterPort,
-    new RedisServerOptions(appendonly, appenddirname, appendfilename, appendfsync));
-await server.RunAsync();
+static string OneOf(string name, string value, params string[] allowed) =>
+    allowed.Contains(value.ToLowerInvariant())
+        ? value.ToLowerInvariant()
+        : throw new ArgumentException($"{name} must be one of: {string.Join(", ", allowed)}");

@@ -1,83 +1,136 @@
 namespace codecrafters_redis;
 
 /// <summary>
-/// Represents a client blocked on a BLPOP operation, waiting for a list element.
+/// The value of a key: <c>byte[]</c> (string), <see cref="Deque{T}"/> (list),
+/// <see cref="SortedSetValue"/> or <see cref="StreamValue"/>.
 /// </summary>
-record BlockedClient(string Key, TaskCompletionSource<string?> TaskCompletionSource);
-
-/// <summary>
-/// Represents a client blocked on an XREAD BLOCK operation, waiting for stream entries.
-/// </summary>
-record BlockedStreamReader(
-    string[] Keys,
-    string[] Ids,
-    TaskCompletionSource<List<(string key, List<StreamEntry> entries)>?> TaskCompletionSource);
-
-/// <summary>
-/// A single entry in a Redis stream, identified by a millisecond-precision timestamp and sequence number.
-/// </summary>
-record StreamEntry(string Id, Dictionary<string, string> Fields);
-
-/// <summary>
-/// A member–score pair in a Redis sorted set.
-/// Members are ordered by ascending score, then lexicographically by member name on ties.
-/// </summary>
-record SortedSetEntry(string Member, double Score) : IComparable<SortedSetEntry>
+sealed record StoredValue(object Data, long? ExpiryMs = null)
 {
-    /// <inheritdoc/>
-    public int CompareTo(SortedSetEntry? other)
+    public bool IsExpired => ExpiryMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+}
+
+/// <summary>The ID of a stream entry: a millisecond timestamp and a sequence number.</summary>
+readonly record struct StreamId(ulong Ms, ulong Seq) : IComparable<StreamId>
+{
+    public static readonly StreamId Max = new(ulong.MaxValue, ulong.MaxValue);
+
+    public int CompareTo(StreamId other) => (Ms, Seq).CompareTo((other.Ms, other.Seq));
+    public override string ToString() => $"{Ms}-{Seq}";
+}
+
+/// <summary>A stream entry. <paramref name="Fields"/> alternates names and values.</summary>
+record StreamEntry(StreamId Id, string[] Fields);
+
+/// <summary>A stream: entries in ascending ID order.</summary>
+sealed class StreamValue
+{
+    public List<StreamEntry> Entries { get; } = [];
+    public StreamId LastId => Entries.Count > 0 ? Entries[^1].Id : default;
+
+    /// <summary>Returns up to <paramref name="count"/> entries from <paramref name="first"/> to <paramref name="last"/>.</summary>
+    public List<StreamEntry> Range(StreamId first, StreamId last, int count = int.MaxValue)
     {
-        if (other == null) return 1;
-        int cmp = Score.CompareTo(other.Score);
-        return cmp != 0 ? cmp : string.Compare(Member, other.Member, StringComparison.Ordinal);
+        int low = 0, high = Entries.Count;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (Entries[middle].Id.CompareTo(first) < 0) low = middle + 1;
+            else high = middle;
+        }
+
+        var result = new List<StreamEntry>();
+        for (int i = low; i < Entries.Count && result.Count < count && Entries[i].Id.CompareTo(last) <= 0; i++)
+            result.Add(Entries[i]);
+        return result;
+    }
+}
+
+/// <summary>
+/// A sorted set: scores by member, plus the members ordered by score and then by name.
+/// Both score lookups and rank lookups avoid scanning the set.
+/// </summary>
+sealed class SortedSetValue
+{
+    private static readonly Comparer<(double Score, string Member)> Order = Comparer<(double Score, string Member)>.Create(
+        (a, b) => a.Score.CompareTo(b.Score) is var c && c != 0 ? c : string.CompareOrdinal(a.Member, b.Member));
+
+    private readonly Dictionary<string, double> _scores = [];
+    private readonly List<(double Score, string Member)> _ordered = [];
+
+    public int Count => _ordered.Count;
+    public (double Score, string Member) this[int rank] => _ordered[rank];
+    public double? Score(string member) => _scores.TryGetValue(member, out double score) ? score : null;
+
+    /// <summary>Adds or moves a member. Returns whether it is new.</summary>
+    public bool Set(string member, double score)
+    {
+        bool isNew = !Remove(member);
+        _scores[member] = score;
+        _ordered.Insert(~_ordered.BinarySearch((score, member), Order), (score, member));
+        return isNew;
     }
 
-    public static bool operator <(SortedSetEntry left, SortedSetEntry right) => left.CompareTo(right) < 0;
-    public static bool operator <=(SortedSetEntry left, SortedSetEntry right) => left.CompareTo(right) <= 0;
-    public static bool operator >(SortedSetEntry left, SortedSetEntry right) => left.CompareTo(right) > 0;
-    public static bool operator >=(SortedSetEntry left, SortedSetEntry right) => left.CompareTo(right) >= 0;
+    public bool Remove(string member)
+    {
+        if (Rank(member) is not int rank) return false;
+        _ordered.RemoveAt(rank);
+        return _scores.Remove(member);
+    }
+
+    public int? Rank(string member) =>
+        _scores.TryGetValue(member, out double score) ? _ordered.BinarySearch((score, member), Order) : null;
 }
 
-/// <summary>
-/// Holds the value and optional expiry timestamp for a Redis key.
-/// Exactly one of <see cref="Value"/>, <see cref="List"/>, <see cref="Stream"/>,
-/// or <see cref="SortedSet"/> is non-null, reflecting the Redis type of the key.
-/// </summary>
-record StoredValue
+/// <summary>A list that adds and removes at both ends in constant time.</summary>
+sealed class Deque<T>
 {
-    /// <summary>The string value for a string key.</summary>
-    public string? Value { get; init; }
+    private T[] _items = new T[4];
+    private int _head;
 
-    /// <summary>The list of elements for a list key.</summary>
-    public List<string>? List { get; init; }
+    public int Count { get; private set; }
+    public T this[int index] => _items[(_head + index) % _items.Length];
 
-    /// <summary>The ordered entries for a stream key.</summary>
-    public List<StreamEntry>? Stream { get; init; }
+    public void PushBack(T item)
+    {
+        Grow();
+        _items[(_head + Count++) % _items.Length] = item;
+    }
 
-    /// <summary>The scored members for a sorted set key.</summary>
-    public List<SortedSetEntry>? SortedSet { get; init; }
+    public void PushFront(T item)
+    {
+        Grow();
+        _head = (_head + _items.Length - 1) % _items.Length;
+        _items[_head] = item;
+        Count++;
+    }
 
-    /// <summary>Unix millisecond timestamp at which this key expires, or <c>null</c> for no expiry.</summary>
-    public long? ExpiryMs { get; init; }
+    public T PopFront()
+    {
+        T item = _items[_head];
+        _items[_head] = default!;
+        _head = (_head + 1) % _items.Length;
+        Count--;
+        return item;
+    }
 
-    /// <summary>Creates a string value with an optional expiry.</summary>
-    public StoredValue(string value, long? expiryMs = null) { Value = value; ExpiryMs = expiryMs; }
-
-    /// <summary>Creates a list value with an optional expiry.</summary>
-    public StoredValue(List<string> list, long? expiryMs = null) { List = list; ExpiryMs = expiryMs; }
-
-    /// <summary>Creates a stream value with an optional expiry.</summary>
-    public StoredValue(List<StreamEntry> stream, long? expiryMs = null) { Stream = stream; ExpiryMs = expiryMs; }
-
-    /// <summary>Creates a sorted set value with an optional expiry.</summary>
-    public StoredValue(List<SortedSetEntry> sortedSet, long? expiryMs = null) { SortedSet = sortedSet; ExpiryMs = expiryMs; }
+    private void Grow()
+    {
+        if (Count < _items.Length) return;
+        var items = new T[_items.Length * 2];
+        for (int i = 0; i < Count; i++) items[i] = this[i];
+        (_items, _head) = (items, 0);
+    }
 }
 
-/// <summary>
-/// Configuration options for the append-only file persistence layer of <see cref="RedisServer"/>.
-/// </summary>
-record RedisServerOptions(
-    string Appendonly = "no",
-    string Appenddirname = "appendonlydir",
-    string Appendfilename = "appendonly.aof",
-    string Appendfsync = "everysec");
+/// <summary>Server settings, named after the Redis options that set them.</summary>
+record RedisServerOptions
+{
+    public int Port { get; init; } = 6379;
+    public string Dir { get; init; } = Directory.GetCurrentDirectory();
+    public string DbFilename { get; init; } = "dump.rdb";
+    public (string Host, int Port)? ReplicaOf { get; init; }
+    public bool AppendOnly { get; init; }
+    public string AppendDirName { get; init; } = "appendonlydir";
+    public string AppendFilename { get; init; } = "appendonly.aof";
+    public string AppendFsync { get; init; } = "everysec";
+}
