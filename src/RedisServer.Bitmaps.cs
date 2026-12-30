@@ -1,236 +1,124 @@
-using System.Net.Sockets;
-using System.Text;
+using System.Numerics;
 
 namespace codecrafters_redis;
 
-partial class RedisServer
+/// <summary>Bitmap commands. Bit 0 is the most significant bit of the first byte.</summary>
+sealed partial class RedisServer
 {
-    private const string BitOffsetError = "-ERR bit offset is not an integer or out of range\r\n";
-    private const string BitValueError = "-ERR bit is not an integer or out of range\r\n";
     private const long MaxBitOffset = (512L * 1024 * 1024 * 8) - 1;
 
-    private string HandleSetBit(Socket client, string[] parts)
+    private static long ParseBitOffset(string value)
     {
-        string result = SetBit(parts[1], parts[2], parts[3]);
-        if (result[0] == ':')
-            NotifyKeyModified(parts[1], client);
-        return result;
+        const string invalid = "ERR bit offset is not an integer or out of range";
+        long offset = ParseLong(value, invalid);
+        return offset is >= 0 and <= MaxBitOffset ? offset : throw new RedisException(invalid);
     }
 
-    private string HandleBitOp(Socket client, string[] parts)
+    /// <summary>Sets or clears a bit, adding zero bytes if needed, and returns its previous value.</summary>
+    private string SetBit(Connection client, string[] args)
     {
-        string result = BitOp(parts);
-        if (result[0] == ':')
-            NotifyKeyModified(parts[2], client);
-        return result;
+        string key = args[1];
+        long offset = ParseBitOffset(args[2]);
+        if (args[3] is not ("0" or "1")) throw new RedisException("ERR bit is not an integer or out of range");
+
+        byte[] bytes = Find<byte[]>(key) ?? [];
+        int index = (int)(offset >> 3);
+        int mask = 0x80 >> (int)(offset & 7);
+        if (index >= bytes.Length)
+        {
+            Array.Resize(ref bytes, index + 1);
+            _data[key] = new StoredValue(bytes, Lookup(key)?.ExpiryMs);
+        }
+
+        bool wasSet = (bytes[index] & mask) != 0;
+        bytes[index] = (byte)(args[3] == "1" ? bytes[index] | mask : bytes[index] & ~mask);
+        Changed(key, args);
+        return Reply.Integer(wasSet ? 1 : 0);
+    }
+
+    /// <summary>Returns a bit. Missing keys and offsets past the end read as 0.</summary>
+    private string GetBit(Connection client, string[] args)
+    {
+        long offset = ParseBitOffset(args[2]);
+        byte[] bytes = Find<byte[]>(args[1]) ?? [];
+        bool isSet = offset >> 3 < bytes.Length && (bytes[offset >> 3] & (0x80 >> (int)(offset & 7))) != 0;
+        return Reply.Integer(isSet ? 1 : 0);
     }
 
     /// <summary>
-    /// Implements <c>BITOP AND|OR|XOR|NOT destkey srckey [srckey ...]</c>. Missing source keys
-    /// count as empty strings, and shorter sources are zero-padded to the longest one.
-    /// Stores the result at destkey (deleting it if the result is empty) and returns its length in bytes.
+    /// Implements <c>BITCOUNT key [start end [BYTE|BIT]]</c>. The range is inclusive and
+    /// negative positions count from the end.
     /// </summary>
-    private string BitOp(string[] parts)
+    private string BitCount(Connection client, string[] args)
     {
-        string op = parts[1].ToUpper();
-        if (op is not ("AND" or "OR" or "XOR" or "NOT"))
-            return "-ERR syntax error\r\n";
-        if (op == "NOT" && parts.Length != 4)
-            return "-ERR BITOP NOT must be called with a single source key.\r\n";
+        if (args.Length == 3) throw new RedisException(SyntaxError);
+        string unit = args.Length == 5 ? args[4].ToUpperInvariant() : "BYTE";
+        if (unit is not ("BYTE" or "BIT")) throw new RedisException(SyntaxError);
 
-        string destKey = parts[2];
-        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var sources = new List<string>();
-        for (int i = 3; i < parts.Length; i++)
+        byte[] bytes = Find<byte[]>(args[1]) ?? [];
+        long first = 0, end = bytes.Length * 8L;
+        if (args.Length > 3)
         {
-            if (!_dataStore.TryGetValue(parts[i], out StoredValue? sv)
-                || (sv.ExpiryMs.HasValue && now > sv.ExpiryMs.Value))
-            {
-                sources.Add(string.Empty);
-                continue;
-            }
-            if (sv.Value == null)
-                return WrongTypeError;
-            sources.Add(sv.Value);
+            long unitBits = unit == "BIT" ? 1 : 8;
+            long total = end / unitBits;
+            long start = ParseLong(args[2]), stop = ParseLong(args[3]);
+            if (start < 0) start = Math.Max(0, start + total);
+            if (stop < 0) stop += total;
+            first = Math.Min(start, total) * unitBits;
+            end = (Math.Min(stop, total - 1) + 1) * unitBits;
         }
+        if (first >= end) return Reply.Integer(0);
 
-        int length = sources.Max(s => s.Length);
-        if (length == 0)
-        {
-            _dataStore.TryRemove(destKey, out _);
-            return ":0\r\n";
-        }
-
-        var result = new char[length];
-        for (int i = 0; i < length; i++)
-        {
-            int acc = ByteAt(sources[0], i);
-            if (op == "NOT")
-                acc = ~acc;
-            for (int s = 1; s < sources.Count; s++)
-            {
-                int b = ByteAt(sources[s], i);
-                acc = op switch { "AND" => acc & b, "OR" => acc | b, _ => acc ^ b };
-            }
-            result[i] = (char)(acc & 0xFF);
-        }
-
-        _dataStore[destKey] = new StoredValue(new string(result));
-        return $":{length}\r\n";
-    }
-
-    private static int ByteAt(string s, int index) => index < s.Length ? s[index] : 0;
-
-    /// <summary>
-    /// Counts set bits in the string stored at <c>parts[1]</c>, optionally limited to
-    /// <c>start end [BYTE|BIT]</c>. Indexes are inclusive and may be negative (counted from the end);
-    /// the unit defaults to BYTE.
-    /// </summary>
-    private string BitCount(string[] parts)
-    {
-        string key = parts[1];
-        bool hasRange = parts.Length >= 4;
-        if (parts.Length == 3 || parts.Length > 5)
-            return "-ERR syntax error\r\n";
-
-        long start = 0, end = 0;
-        bool bitUnit = false;
-        if (hasRange)
-        {
-            if (!long.TryParse(parts[2], out start) || !long.TryParse(parts[3], out end))
-                return "-ERR value is not an integer or out of range\r\n";
-            if (parts.Length == 5)
-            {
-                string unit = parts[4].ToUpper();
-                if (unit == "BIT") bitUnit = true;
-                else if (unit != "BYTE") return "-ERR syntax error\r\n";
-            }
-        }
-
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return ":0\r\n";
-        if (sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value)
-        {
-            _dataStore.TryRemove(key, out _);
-            return ":0\r\n";
-        }
-        if (sv.Value == null)
-            return WrongTypeError;
-
-        string bytes = sv.Value;
-        long total = bitUnit ? bytes.Length * 8L : bytes.Length;
-        if (!hasRange) { start = 0; end = total - 1; }
-        if (start < 0) start = Math.Max(0, start + total);
-        if (end < 0) end = Math.Max(0, end + total);
-        if (end >= total) end = total - 1;
-        if (total == 0 || start > end)
-            return ":0\r\n";
-
-        long firstBit = bitUnit ? start : start * 8;
-        long lastBit = bitUnit ? end : (end * 8) + 7;
-
+        // Count whole bytes, then take off the bits outside the range at either end.
+        ReadOnlySpan<byte> range = bytes.AsSpan((int)(first >> 3), (int)((end + 7) >> 3) - (int)(first >> 3));
         long count = 0;
-        for (long bit = firstBit; bit <= lastBit;)
-        {
-            int byteIndex = (int)(bit >> 3);
-            int bitInByte = (int)(bit & 7);
-            if (bitInByte == 0 && bit + 7 <= lastBit)
-            {
-                count += System.Numerics.BitOperations.PopCount((uint)bytes[byteIndex]);
-                bit += 8;
-            }
-            else
-            {
-                if ((bytes[byteIndex] & (0x80 >> bitInByte)) != 0) count++;
-                bit++;
-            }
-        }
-        return $":{count}\r\n";
+        foreach (byte b in range) count += BitOperations.PopCount(b);
+        count -= BitOperations.PopCount((uint)(range[0] & ~(0xFF >> (int)(first & 7))));
+        if ((end & 7) != 0) count -= BitOperations.PopCount((uint)(range[^1] & (0xFF >> (int)(end & 7))));
+        return Reply.Integer(count);
     }
 
     /// <summary>
-    /// Returns the length in bytes of the string stored at <paramref name="key"/>, or 0 if it does not exist.
-    /// Strings hold one char per byte (see <see cref="SetBit"/>), so the char count is the byte count.
+    /// Implements <c>BITOP AND|OR|XOR|NOT destination source [source ...]</c>. Missing keys count
+    /// as empty, and shorter sources are padded with zero bytes. An empty result deletes the destination.
     /// </summary>
-    private string StrLen(string key)
+    private string BitOp(Connection client, string[] args)
     {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return ":0\r\n";
-        if (sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value)
+        string operation = args[1].ToUpperInvariant();
+        if (operation is not ("AND" or "OR" or "XOR" or "NOT")) throw new RedisException(SyntaxError);
+        if (operation == "NOT" && args.Length != 4)
+            throw new RedisException("ERR BITOP NOT must be called with a single source key.");
+
+        List<byte[]> sources = [.. args.Skip(3).Select(key => Find<byte[]>(key) ?? [])];
+        var result = new byte[sources.Max(source => source.Length)];
+        sources[0].CopyTo(result, 0);
+        if (operation == "NOT")
+            for (int i = 0; i < result.Length; i++) result[i] = (byte)~result[i];
+
+        foreach (byte[] source in sources.Skip(1))
         {
-            _dataStore.TryRemove(key, out _);
-            return ":0\r\n";
-        }
-        return sv.Value != null ? $":{sv.Value.Length}\r\n" : WrongTypeError;
-    }
-
-    /// <summary>
-    /// Returns the bit at <paramref name="offsetStr"/> in the string stored at <paramref name="key"/>.
-    /// Missing keys and offsets past the end of the string read as 0.
-    /// </summary>
-    private string GetBit(string key, string offsetStr)
-    {
-        if (!long.TryParse(offsetStr, out long offset) || offset < 0 || offset > MaxBitOffset)
-            return BitOffsetError;
-
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return ":0\r\n";
-        if (sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value)
-        {
-            _dataStore.TryRemove(key, out _);
-            return ":0\r\n";
-        }
-        if (sv.Value == null)
-            return WrongTypeError;
-
-        long byteIndex = offset >> 3;
-        if (byteIndex >= sv.Value.Length)
-            return ":0\r\n";
-
-        int mask = 0x80 >> (int)(offset & 7);
-        return (sv.Value[(int)byteIndex] & mask) != 0 ? ":1\r\n" : ":0\r\n";
-    }
-
-    /// <summary>
-    /// Sets or clears the bit at <paramref name="offsetStr"/> in the string stored at
-    /// <paramref name="key"/>, growing the string with zero bytes as needed.
-    /// Bitmaps are stored as strings with one char per byte (0–255); bit 0 is the
-    /// most significant bit of the first byte. Returns the bit's previous value.
-    /// </summary>
-    private string SetBit(string key, string offsetStr, string bitStr)
-    {
-        if (!long.TryParse(offsetStr, out long offset) || offset < 0 || offset > MaxBitOffset)
-            return BitOffsetError;
-        if (bitStr != "0" && bitStr != "1")
-            return BitValueError;
-
-        string current = string.Empty;
-        long? expiryMs = null;
-        if (_dataStore.TryGetValue(key, out StoredValue? sv))
-        {
-            bool expired = sv.ExpiryMs.HasValue && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() > sv.ExpiryMs.Value;
-            if (!expired)
+            for (int i = 0; i < result.Length; i++)
             {
-                if (sv.Value == null)
-                    return WrongTypeError;
-                current = sv.Value;
-                expiryMs = sv.ExpiryMs;
+                byte other = i < source.Length ? source[i] : (byte)0;
+                result[i] = operation switch
+                {
+                    "AND" => (byte)(result[i] & other),
+                    "OR" => (byte)(result[i] | other),
+                    _ => (byte)(result[i] ^ other)
+                };
             }
         }
 
-        int byteIndex = (int)(offset >> 3);
-        int mask = 0x80 >> (int)(offset & 7);
-
-        var bytes = new StringBuilder(current, Math.Max(current.Length, byteIndex + 1));
-        if (bytes.Length <= byteIndex)
-            bytes.Append('\0', byteIndex + 1 - bytes.Length);
-
-        int oldByte = bytes[byteIndex];
-        int oldBit = (oldByte & mask) != 0 ? 1 : 0;
-        int newByte = bitStr == "1" ? oldByte | mask : oldByte & ~mask;
-        bytes[byteIndex] = (char)newByte;
-
-        _dataStore[key] = new StoredValue(bytes.ToString(), expiryMs);
-        return $":{oldBit}\r\n";
+        string destination = args[2];
+        if (result.Length > 0)
+        {
+            _data[destination] = new StoredValue(result);
+            Changed(destination, args);
+        }
+        else if (Lookup(destination) != null)
+        {
+            Delete(destination);
+        }
+        return Reply.Integer(result.Length);
     }
 }

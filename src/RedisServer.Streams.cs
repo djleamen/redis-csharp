@@ -1,412 +1,126 @@
-using System.Text;
+using System.Globalization;
 
 namespace codecrafters_redis;
 
-partial class RedisServer
+sealed partial class RedisServer
 {
-    /// <summary>
-    /// Appends a new entry to the stream stored at the key specified in <paramref name="parts"/>.
-    /// Auto-generates the entry ID when <c>*</c> is provided.
-    /// </summary>
-    private string XAdd(string[] parts)
+    private const string InvalidStreamId = "ERR Invalid stream ID specified as stream command argument";
+
+    /// <summary>Implements <c>XADD key id field value [field value ...]</c>.</summary>
+    private string XAdd(Connection client, string[] args)
     {
-        string key = parts[1];
-        string entryId = parts[2];
-        int fieldCount = parts.Length - 3;
+        if (args.Length % 2 == 0) throw new RedisException("ERR wrong number of arguments for 'xadd' command");
 
-        if (fieldCount % 2 != 0)
-            return "-ERR wrong number of arguments for XADD\r\n";
+        string key = args[1];
+        StreamId last = Find<StreamValue>(key)?.LastId ?? default;
+        StreamId id = NextStreamId(args[2], last);
+        if (id == default) throw new RedisException("ERR The ID specified in XADD must be greater than 0-0");
+        if (id.CompareTo(last) <= 0)
+            throw new RedisException("ERR The ID specified in XADD is equal or smaller than the target stream top item");
 
-        long millisTime = 0;
-        long seqNum = 0;
-        string? errorResponse = ResolveStreamId(key, entryId, ref millisTime, ref seqNum, ref entryId);
-
-        if (errorResponse != null)
-            return errorResponse;
-
-        if (millisTime == 0 && seqNum == 0)
-            return "-ERR The ID specified in XADD must be greater than 0-0\r\n";
-
-        if (_dataStore.TryGetValue(key, out StoredValue? existing) && existing.Stream?.Count > 0)
-        {
-            var last = existing.Stream[^1];
-            string[] lp = last.Id.Split('-');
-            long lm = long.Parse(lp[0]), ls = long.Parse(lp[1]);
-
-            if (millisTime < lm || (millisTime == lm && seqNum <= ls))
-                return "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
-        }
-
-        var fields = new Dictionary<string, string>();
-        for (int i = 3; i < parts.Length; i += 2)
-            fields[parts[i]] = parts[i + 1];
-
-        var entry = new StreamEntry(entryId, fields);
-
-        if (!_dataStore.ContainsKey(key))
-        {
-            _dataStore[key] = new StoredValue(new List<StreamEntry> { entry });
-        }
-        else if (_dataStore.TryGetValue(key, out StoredValue? sv) && sv.Stream != null)
-        {
-            sv.Stream.Add(entry);
-        }
-        else
-        {
-            return WrongTypeError;
-        }
-
-        UnblockWaitingStreamReaders(key);
-        return $"${entryId.Length}\r\n{entryId}\r\n";
+        FindOrCreate<StreamValue>(key).Entries.Add(new StreamEntry(id, args[3..]));
+        Changed(key, [args[0], key, id.ToString(), .. args.AsSpan(3)]);
+        return Reply.Bulk(id.ToString());
     }
 
-    private async Task<string> XRead(string[] parts)
+    /// <summary>Works out the ID for a new entry, which may be given as <c>*</c>, <c>ms-*</c> or in full.</summary>
+    private static StreamId NextStreamId(string text, StreamId last)
     {
-        if (!TryParseXReadArgs(parts, out int blockTimeout, out int streamCount, out string[] keys, out string[] ids, out string? error))
-            return error!;
+        if (text == "*")
+        {
+            var now = new StreamId((ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), 0);
+            return now.CompareTo(last) > 0 ? now : last with { Seq = last.Seq + 1 };
+        }
+        if (!text.EndsWith("-*")) return ParseStreamId(text, 0);
 
-        ResolveCurrentStreamIds(keys, ids, streamCount);
+        ulong ms = ParseStreamId(text[..^2], 0).Ms;
+        return new StreamId(ms, ms == last.Ms ? last.Seq + 1 : 0);
+    }
 
-        var results = CollectStreamResults(keys, ids, streamCount);
+    /// <summary>Parses <c>ms-seq</c>, or <c>ms</c> with <paramref name="defaultSeq"/>.</summary>
+    private static StreamId ParseStreamId(string text, ulong defaultSeq)
+    {
+        int dash = text.IndexOf('-');
+        string ms = dash < 0 ? text : text[..dash];
+        ulong seq = defaultSeq;
+        if (!ulong.TryParse(ms, NumberStyles.None, CultureInfo.InvariantCulture, out ulong parsedMs)
+            || (dash >= 0 && !ulong.TryParse(text.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out seq)))
+            throw new RedisException(InvalidStreamId);
+        return new StreamId(parsedMs, seq);
+    }
 
-        if (results.Count == 0 && blockTimeout >= 0)
-            results = await AwaitBlockedXRead(keys, ids, streamCount, blockTimeout) ?? [];
+    /// <summary>Like <see cref="ParseStreamId"/>, but accepts <c>-</c> and <c>+</c> for the lowest and highest ID.</summary>
+    private static StreamId ParseRangeId(string text, ulong defaultSeq) => text switch
+    {
+        "-" => default,
+        "+" => StreamId.Max,
+        _ => ParseStreamId(text, defaultSeq)
+    };
 
-        if (results.Count == 0)
-            return "*-1\r\n";
-
-        return BuildXReadResponse(results);
+    /// <summary>Implements <c>XRANGE key start end [COUNT count]</c>.</summary>
+    private string XRange(Connection client, string[] args)
+    {
+        StreamId first = ParseRangeId(args[2], 0), last = ParseRangeId(args[3], ulong.MaxValue);
+        int count = int.MaxValue;
+        if (args.Length > 4)
+        {
+            if (args.Length != 6 || !args[4].Equals("COUNT", StringComparison.OrdinalIgnoreCase))
+                throw new RedisException(SyntaxError);
+            count = (int)Math.Clamp(ParseLong(args[5]), 0, int.MaxValue);
+        }
+        return EncodeEntries(Find<StreamValue>(args[1])?.Range(first, last, count) ?? []);
     }
 
     /// <summary>
-    /// Parses XREAD arguments: optional BLOCK timeout, STREAMS keyword, stream keys and IDs.
-    /// Returns false and sets <paramref name="error"/> on invalid input.
+    /// Implements <c>XREAD [COUNT count] [BLOCK milliseconds] STREAMS key [key ...] id [id ...]</c>.
+    /// The ID <c>$</c> stands for the last entry at the time of the call.
     /// </summary>
-    private static bool TryParseXReadArgs(string[] parts, out int blockTimeout, out int streamCount,
-        out string[] keys, out string[] ids, out string? error)
+    private string? XRead(Connection client, string[] args)
     {
-        blockTimeout = -1;
-        int streamsIndex = 1;
-        streamCount = 0;
-        keys = [];
-        ids = [];
-
-        if (parts[1].ToUpper() == "BLOCK")
+        int count = int.MaxValue;
+        TimeSpan? timeout = null;
+        int i = 1;
+        for (; i + 1 < args.Length && !args[i].Equals("STREAMS", StringComparison.OrdinalIgnoreCase); i += 2)
         {
-            if (parts.Length < 6)
+            long value = ParseLong(args[i + 1]);
+            switch (args[i].ToUpperInvariant())
             {
-                error = "-ERR wrong number of arguments for XREAD\r\n";
-                return false;
-            }
-            if (!int.TryParse(parts[2], out blockTimeout))
-            {
-                error = "-ERR timeout is not an integer or out of range\r\n";
-                return false;
-            }
-            streamsIndex = 3;
-        }
-
-        if (parts[streamsIndex].ToUpper() != "STREAMS")
-        {
-            error = "-ERR wrong number of arguments for XREAD\r\n";
-            return false;
-        }
-
-        int argsAfterStreams = parts.Length - streamsIndex - 1;
-        if (argsAfterStreams % 2 != 0)
-        {
-            error = "-ERR wrong number of arguments for XREAD\r\n";
-            return false;
-        }
-
-        streamCount = argsAfterStreams / 2;
-        keys = new string[streamCount];
-        ids = new string[streamCount];
-
-        for (int i = 0; i < streamCount; i++)
-        {
-            keys[i] = parts[streamsIndex + 1 + i];
-            ids[i] = parts[streamsIndex + 1 + streamCount + i];
-        }
-
-        error = null;
-        return true;
-    }
-
-    /// <summary>
-    /// Replaces any <c>$</c> ID placeholder in <paramref name="ids"/> with the actual last
-    /// entry ID of the corresponding stream, or <c>0-0</c> if the stream is empty.
-    /// </summary>
-    private void ResolveCurrentStreamIds(string[] keys, string[] ids, int count)
-    {
-        for (int i = 0; i < count; i++)
-        {
-            if (ids[i] != "$")
-                continue;
-
-            ids[i] = (_dataStore.TryGetValue(keys[i], out StoredValue? sv) && sv.Stream?.Count > 0)
-                ? sv.Stream[^1].Id
-                : "0-0";
-        }
-    }
-
-    /// <summary>
-    /// Registers blocked XREAD waiters, waits for new entries or timeout, then cleans up
-    /// and returns the collected results, or <c>null</c> on timeout.
-    /// </summary>
-    private async Task<List<(string key, List<StreamEntry> entries)>?> AwaitBlockedXRead(
-        string[] keys, string[] ids, int streamCount, int blockTimeout)
-    {
-        var tcs = new TaskCompletionSource<List<(string key, List<StreamEntry> entries)>?>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-
-        lock (_blockedStreamReadersLock)
-        {
-            for (int i = 0; i < streamCount; i++)
-            {
-                if (!_blockedStreamReaders.ContainsKey(keys[i]))
-                    _blockedStreamReaders[keys[i]] = new Queue<BlockedStreamReader>();
-                _blockedStreamReaders[keys[i]].Enqueue(new BlockedStreamReader(keys, ids, tcs));
+                case "COUNT": count = value > 0 ? (int)Math.Min(value, int.MaxValue) : int.MaxValue; break;
+                case "BLOCK": timeout = ParseTimeout(value); break;
+                default: throw new RedisException(SyntaxError);
             }
         }
 
-        Task<List<(string, List<StreamEntry>)>?> entriesTask = tcs.Task;
-        _ = blockTimeout > 0
-            ? await Task.WhenAny(entriesTask, Task.Delay(blockTimeout))
-            : (await Task.WhenAny(entriesTask), entriesTask).Item1;
+        string[] rest = i < args.Length ? args[(i + 1)..] : [];
+        if (rest.Length == 0) throw new RedisException(SyntaxError);
+        if (rest.Length % 2 != 0)
+            throw new RedisException("ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.");
 
-        CancelBlockedXReadWaiters(keys, streamCount, tcs);
-
-        if (entriesTask.IsCompletedSuccessfully && entriesTask.Result != null)
-            return entriesTask.Result;
-        return null;
+        string[] keys = rest[..(rest.Length / 2)];
+        StreamId[] after = [.. keys.Zip(rest[keys.Length..], (key, id) =>
+        {
+            StreamId last = Find<StreamValue>(key)?.LastId ?? default;
+            return id == "$" ? last : ParseStreamId(id, 0);
+        })];
+        return ReplyOrWait(client, keys, () => ReadStreams(keys, after, count), timeout);
     }
 
-    /// <summary>
-    /// Removes the TCS associated with a timed-out or cancelled XREAD from all blocked-reader queues.
-    /// </summary>
-    private void CancelBlockedXReadWaiters(string[] keys, int streamCount,
-        TaskCompletionSource<List<(string key, List<StreamEntry> entries)>?> tcs)
+    /// <summary>Returns the entries that come after the given IDs, or null if there are none.</summary>
+    private string? ReadStreams(string[] keys, StreamId[] after, int count)
     {
-        lock (_blockedStreamReadersLock)
+        var streams = new List<string>();
+        for (int i = 0; i < keys.Length; i++)
         {
-            for (int i = 0; i < streamCount; i++)
-            {
-                if (_blockedStreamReaders.TryGetValue(keys[i], out var q))
-                {
-                    var temp = new Queue<BlockedStreamReader>();
-                    while (q.Count > 0)
-                    {
-                        var r = q.Dequeue();
-                        if (r.TaskCompletionSource != tcs) temp.Enqueue(r);
-                    }
-                    if (temp.Count > 0) _blockedStreamReaders[keys[i]] = temp;
-                    else _blockedStreamReaders.TryRemove(keys[i], out _);
-                }
-            }
+            if (after[i] == StreamId.Max || Lookup(keys[i])?.Data is not StreamValue stream) continue;
+            StreamId first = after[i].Seq == ulong.MaxValue
+                ? new StreamId(after[i].Ms + 1, 0)
+                : after[i] with { Seq = after[i].Seq + 1 };
+            List<StreamEntry> entries = stream.Range(first, StreamId.Max, count);
+            if (entries.Count > 0) streams.Add(Reply.Array([Reply.Bulk(keys[i]), EncodeEntries(entries)]));
         }
+        return streams.Count > 0 ? Reply.Array(streams) : null;
     }
 
-    /// <summary>
-    /// Returns the entries in the stream at <paramref name="key"/> whose IDs fall within
-    /// the inclusive range from <paramref name="startId"/> to <paramref name="endId"/>.
-    /// </summary>
-    private string XRange(string key, string startId, string endId)
-    {
-        if (!_dataStore.TryGetValue(key, out StoredValue? sv))
-            return "*0\r\n";
-
-        if (sv.Stream == null)
-            return WrongTypeError;
-
-        var (startMs, startSeq) = RespParser.ParseStreamId(startId, true);
-        var (endMs, endSeq) = RespParser.ParseStreamId(endId, false);
-
-        var matching = new List<StreamEntry>();
-        foreach (var entry in sv.Stream)
-        {
-            string[] p = entry.Id.Split('-');
-            long em = long.Parse(p[0]), es = long.Parse(p[1]);
-
-            bool inRange = (em > startMs && em < endMs)
-                || (em == startMs && em == endMs && es >= startSeq && es <= endSeq)
-                || (em == startMs && em != endMs && es >= startSeq)
-                || (em == endMs && em != startMs && es <= endSeq);
-
-            if (inRange) matching.Add(entry);
-        }
-
-        return BuildStreamEntryArray(matching);
-    }
-
-    /// <summary>
-    /// Wakes up blocked XREAD clients waiting on <paramref name="key"/> with newly available entries.
-    /// </summary>
-    private void UnblockWaitingStreamReaders(string key)
-    {
-        lock (_blockedStreamReadersLock)
-        {
-            if (!_blockedStreamReaders.TryGetValue(key, out var queue) || queue.Count == 0)
-                return;
-
-            var toUnblock = new List<BlockedStreamReader>();
-            while (queue.Count > 0)
-                toUnblock.Add(queue.Dequeue());
-            _blockedStreamReaders.TryRemove(key, out _);
-
-            foreach (var reader in toUnblock)
-            {
-                var results = CollectStreamResults(reader.Keys, reader.Ids, reader.Keys.Length);
-                if (results.Count > 0)
-                    reader.TaskCompletionSource.TrySetResult(results);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Queries each specified stream for entries newer than the given IDs and returns the results.
-    /// </summary>
-    private List<(string key, List<StreamEntry> entries)> CollectStreamResults(
-        string[] keys, string[] ids, int count)
-    {
-        var results = new List<(string, List<StreamEntry>)>();
-
-        for (int i = 0; i < count; i++)
-        {
-            if (!_dataStore.TryGetValue(keys[i], out StoredValue? sv) || sv.Stream == null)
-                continue;
-
-            var (startMs, startSeq) = RespParser.ParseStreamId(ids[i], true);
-            var matching = new List<StreamEntry>();
-
-            foreach (var entry in sv.Stream)
-            {
-                string[] p = entry.Id.Split('-');
-                long em = long.Parse(p[0]), es = long.Parse(p[1]);
-                if (em > startMs || (em == startMs && es > startSeq))
-                    matching.Add(entry);
-            }
-
-            if (matching.Count > 0)
-                results.Add((keys[i], matching));
-        }
-
-        return results;
-    }
-
-    /// <summary>
-    /// Builds the nested RESP array response for XREAD results.
-    /// </summary>
-    private static string BuildXReadResponse(List<(string key, List<StreamEntry> entries)> results)
-    {
-        var sb = new StringBuilder();
-        sb.Append($"*{results.Count}\r\n");
-
-        foreach (var (key, entries) in results)
-        {
-            sb.Append("*2\r\n");
-            sb.Append($"${key.Length}\r\n{key}\r\n");
-            sb.Append(BuildStreamEntryArray(entries));
-        }
-
-        return sb.ToString();
-    }
-
-    /// <summary>
-    /// Builds a RESP array of stream entries (each entry is a two-element array of ID and field map).
-    /// </summary>
-    private static string BuildStreamEntryArray(List<StreamEntry> entries)
-    {
-        var sb = new StringBuilder();
-        sb.Append($"*{entries.Count}\r\n");
-
-        foreach (var entry in entries)
-        {
-            sb.Append("*2\r\n");
-            sb.Append($"${entry.Id.Length}\r\n{entry.Id}\r\n");
-            sb.Append($"*{entry.Fields.Count * 2}\r\n");
-
-            foreach (var kvp in entry.Fields)
-            {
-                sb.Append($"${kvp.Key.Length}\r\n{kvp.Key}\r\n");
-                sb.Append($"${kvp.Value.Length}\r\n{kvp.Value}\r\n");
-            }
-        }
-
-        return sb.ToString();
-    }
-
-    /// <summary>
-    /// Resolves the stream entry ID (or wildcard) for XADD, computing the actual milliseconds
-    /// and sequence number and updating <paramref name="resolvedId"/>.
-    /// </summary>
-    /// <returns>An error RESP string on failure, or <c>null</c> on success.</returns>
-    private string? ResolveStreamId(string key, string rawId,
-        ref long millisTime, ref long seqNum, ref string resolvedId)
-    {
-        if (rawId == "*")
-        {
-            ResolveAutoId(key, ref millisTime, ref seqNum);
-            resolvedId = $"{millisTime}-{seqNum}";
-            return null;
-        }
-
-        string[] idParts = rawId.Split('-');
-        if (idParts.Length != 2 || !long.TryParse(idParts[0], out millisTime))
-            return "-ERR Invalid stream ID specified as stream command argument\r\n";
-
-        if (idParts[1] == "*")
-        {
-            ResolvePartialSeqNum(key, millisTime, ref seqNum);
-            resolvedId = $"{millisTime}-{seqNum}";
-            return null;
-        }
-
-        if (!long.TryParse(idParts[1], out seqNum))
-            return "-ERR Invalid stream ID specified as stream command argument\r\n";
-
-        return null;
-    }
-
-    /// <summary>
-    /// Sets <paramref name="millisTime"/> to the current time and computes the next
-    /// auto-incremented sequence number for a fully-wildcarded XADD entry ID (<c>*</c>).
-    /// </summary>
-    private void ResolveAutoId(string key, ref long millisTime, ref long seqNum)
-    {
-        millisTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        seqNum = 0;
-
-        if (_dataStore.TryGetValue(key, out StoredValue? sv) && sv.Stream?.Count > 0)
-        {
-            var last = sv.Stream[^1];
-            string[] lp = last.Id.Split('-');
-            long lm = long.Parse(lp[0]), ls = long.Parse(lp[1]);
-
-            if (millisTime == lm) seqNum = ls + 1;
-            else if (millisTime <= lm) { millisTime = lm; seqNum = ls + 1; }
-        }
-    }
-
-    /// <summary>
-    /// Computes the next auto-incremented sequence number for a partially-wildcarded XADD
-    /// entry ID (<c>ms-*</c>), where the millisecond part is already fixed.
-    /// </summary>
-    private void ResolvePartialSeqNum(string key, long millisTime, ref long seqNum)
-    {
-        seqNum = 0;
-        if (_dataStore.TryGetValue(key, out StoredValue? sv) && sv.Stream?.Count > 0)
-        {
-            var last = sv.Stream[^1];
-            string[] lp = last.Id.Split('-');
-            long lm = long.Parse(lp[0]), ls = long.Parse(lp[1]);
-
-            if (millisTime == lm) seqNum = ls + 1;
-            else if (millisTime == 0) seqNum = 1;
-        }
-        else if (millisTime == 0)
-        {
-            seqNum = 1;
-        }
-    }
+    private static string EncodeEntries(List<StreamEntry> entries) =>
+        Reply.Array([.. entries.Select(e => Reply.Array([Reply.Bulk(e.Id.ToString()), Reply.BulkArray(e.Fields)]))]);
 }
